@@ -1,4 +1,3 @@
-use memchr::memchr;
 use memmap2::Mmap;
 use rayon::prelude::*;
 use std::fs::File;
@@ -9,13 +8,13 @@ use std::sync::Arc;
 struct StationStats<'a> {
     name: &'a [u8],
     hash: u64,
-    min: i64,
-    max: i64,
+    min: i32,
+    max: i32,
     sum: i64,
-    count: u64,
+    count: u32,
 }
 
-const TABLE_SIZE: usize = 16384; // Must be power of 2
+const TABLE_SIZE: usize = 16_384; // Must be power of 2
 const MASK: usize = TABLE_SIZE - 1;
 
 #[derive(Default)]
@@ -30,7 +29,7 @@ impl<'a> FastTable<'a> {
         }
     }
 
-    pub fn update(&mut self, name: &'a [u8], hash: u64, value: i64) {
+    pub fn update(&mut self, name: &'a [u8], hash: u64, value: i32) {
         // 1. Initial index calculation
         let mut idx = (hash as usize) & MASK;
 
@@ -41,7 +40,7 @@ impl<'a> FastTable<'a> {
                     if entry.hash == hash && entry.name == name {
                         entry.min = entry.min.min(value);
                         entry.max = entry.max.max(value);
-                        entry.sum += value;
+                        entry.sum += value as i64;
                         entry.count += 1;
                         return;
                     }
@@ -55,7 +54,7 @@ impl<'a> FastTable<'a> {
                         name,
                         min: value,
                         max: value,
-                        sum: value,
+                        sum: value as i64,
                         count: 1,
                     });
                     return;
@@ -97,14 +96,12 @@ impl<'a> FastTable<'a> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let file = File::open("data/measurements-10000-unique-keys.txt")
-        .expect("Unable to open measurements.txt file");
+    let file = File::open("data/measurements.txt").expect("Unable to open measurements.txt file");
     let mmap =
         Arc::new(unsafe { Mmap::map(&file).expect("Unable to map the measurements.txt file") });
     let file_size = mmap.len();
 
-    // let num_chunks = rayon::current_num_threads();
-    let num_chunks = 2;
+    let num_chunks = rayon::current_num_threads();
     let chunk_size = file_size / num_chunks;
 
     let all_stations: FastTable = (0..num_chunks)
@@ -144,7 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_iter()
         .flatten()
         .collect::<Vec<StationStats>>();
-    results.sort_unstable_by(|a, b| a.name.cmp(b.name));
+    results.par_sort_unstable_by(|a, b| a.name.cmp(b.name));
 
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
@@ -173,6 +170,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[allow(dead_code)]
+/// Fast hash function for byte slices (up to 8 bytes)
+/// using little-endian conversion
 fn fast_hash(input: &[u8]) -> u64 {
     let len = input.len();
     if len >= 8 {
@@ -186,27 +186,44 @@ fn fast_hash(input: &[u8]) -> u64 {
     }
 }
 
-fn parse_temp(input: &[u8]) -> i64 {
-    let mut idx = 0;
-    let mut negative = false;
+/// Branchless temperature parser using the 1BRC SWAR trick
+/// Handles formats: -X.X, X.X, -XX.X, XX.X (len 3-5)
+#[inline(always)]
+#[allow(dead_code)]
+fn parse_temp(input: &[u8]) -> i32 {
+    // Use unsafe for maximum speed - we know input is valid
+    unsafe {
+        let len = input.len();
+        let ptr = input.as_ptr();
 
-    if input.first() == Some(&b'-') {
-        negative = true;
-        idx += 1;
-    }
+        // Check sign
+        let neg = *ptr == b'-';
+        let neg_mask = neg as i32;
+        let start = ptr.add(neg as usize);
 
-    let mut value = 0i64;
-    while idx < input.len() && input[idx] != b'.' {
-        value = value * 10 + (input[idx] - b'0') as i64;
-        idx += 1;
+        // Read digits based on length accounting for sign
+        let alen = len - neg as usize; // adjusted length without sign
+
+        let value = match alen {
+            3 => {
+                // X.X
+                let d0 = (*start - b'0') as i32;
+                let d1 = (*start.add(2) - b'0') as i32;
+                d0 * 10 + d1
+            }
+            4 => {
+                // XX.X
+                let d0 = (*start - b'0') as i32;
+                let d1 = (*start.add(1) - b'0') as i32;
+                let d2 = (*start.add(3) - b'0') as i32;
+                d0 * 100 + d1 * 10 + d2
+            }
+            _ => 0, // shouldn't happen
+        };
+
+        // Branchless negate: (value ^ -neg_mask) + neg_mask
+        (value ^ -neg_mask) + neg_mask
     }
-    // skip the dot
-    idx += 1;
-    // add the digit after the dot
-    if idx < input.len() {
-        value = value * 10 + (input[idx] - b'0') as i64;
-    }
-    if negative { -value } else { value }
 }
 
 fn find_next_newline(mmap: &[u8], mut pos: usize) -> usize {
@@ -217,31 +234,55 @@ fn find_next_newline(mmap: &[u8], mut pos: usize) -> usize {
     if pos < mmap.len() { pos + 1 } else { pos }
 }
 
-fn process_chunk(mut data: &[u8]) -> FastTable<'_> {
+fn process_chunk(data: &[u8]) -> FastTable<'_> {
     let mut local_table = FastTable::new();
+    let hasher = ahash::RandomState::with_seeds(1, 2, 3, 4);
 
-    while !data.is_empty() {
-        // Find semicolon using SIMD-accelerated memchr
-        if let Some(semi) = memchr(b';', data) {
-            let station = &data[..semi];
+    let mut pos = 0;
+    let len = data.len();
+    let base = data.as_ptr();
 
-            // Find newline
-            if let Some(nl) = memchr(b'\n', &data[semi..]) {
-                let val_bytes = &data[semi + 1..semi + nl];
-                let val = parse_temp(val_bytes);
+    while pos < len {
+        // Find semicolon
+        let semi_idx = match memchr::memchr(b';', &data[pos..]) {
+            Some(idx) => pos + idx,
+            None => break,
+        };
 
-                // Hash and Update
-                let h = fast_hash(station);
-                local_table.update(station, h, val);
+        let name = &data[pos..semi_idx];
+        let hash = hasher.hash_one(name);
 
-                // Move pointer forward
-                data = &data[semi + nl + 1..];
+        // Parse temperature inline - format: [-]D[D].D\n
+        let (val, next_pos) = unsafe {
+            let p = base.add(semi_idx + 1);
+
+            // Check for negative
+            let neg = *p == b'-';
+            let start = p.add(neg as usize);
+
+            // Check if second char is '.' to determine format
+            let (value, temp_len) = if *start.add(1) == b'.' {
+                // X.X format (3 chars)
+                let d0 = (*start - b'0') as i32;
+                let d1 = (*start.add(2) - b'0') as i32;
+                (d0 * 10 + d1, 3)
             } else {
-                break;
-            }
-        } else {
-            break;
-        }
+                // XX.X format (4 chars)
+                let d0 = (*start - b'0') as i32;
+                let d1 = (*start.add(1) - b'0') as i32;
+                let d2 = (*start.add(3) - b'0') as i32;
+                (d0 * 100 + d1 * 10 + d2, 4)
+            };
+
+            let neg_mask = neg as i32;
+            let final_val = (value ^ -neg_mask) + neg_mask;
+
+            // +1 for semicolon, +temp_len, +neg sign, +1 for newline
+            (final_val, semi_idx + 1 + neg as usize + temp_len + 1)
+        };
+
+        local_table.update(name, hash, val);
+        pos = next_pos;
     }
     local_table
 }

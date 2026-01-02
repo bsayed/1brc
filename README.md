@@ -1,0 +1,251 @@
+# One Billion Row Challenge (1BRC) - Rust Implementation
+
+A high-performance Rust solution for the [One Billion Row Challenge](https://github.com/gunnarmorling/1brc), designed to process 1 billion temperature measurements as fast as possible.
+
+## Performance
+
+- **Current:** ~2.28 seconds on Apple M4 Max (10P + 4E cores)
+- **Target:** 1.5 seconds
+- **File size:** ~15.9 GB (1 billion rows)
+- **Throughput:** ~7 GB/s
+
+## Architecture Overview
+
+```mermaid
+flowchart TB
+    subgraph Input
+        F[measurements.txt<br/>15.9 GB]
+    end
+
+    subgraph Memory Mapping
+        M[Memory-Mapped File<br/>memmap2]
+    end
+
+    subgraph Parallel Processing
+        C1[Chunk 1]
+        C2[Chunk 2]
+        C3[Chunk ...]
+        CN[Chunk N]
+    end
+
+    subgraph Per-Thread Processing
+        P1[FastTable 1]
+        P2[FastTable 2]
+        P3[FastTable ...]
+        PN[FastTable N]
+    end
+
+    subgraph Merge Phase
+        R[Reduce/Merge<br/>All FastTables]
+    end
+
+    subgraph Output
+        S[Sort by Station Name]
+        O[Formatted Output<br/>stdout]
+    end
+
+    F --> M
+    M --> C1 & C2 & C3 & CN
+    C1 --> P1
+    C2 --> P2
+    C3 --> P3
+    CN --> PN
+    P1 & P2 & P3 & PN --> R
+    R --> S --> O
+```
+
+## Data Flow
+
+```mermaid
+sequenceDiagram
+    participant Main
+    participant Rayon as Rayon ThreadPool
+    participant Chunk as Chunk Processor
+    participant Table as FastTable
+
+    Main->>Main: Open file & create mmap
+    Main->>Main: Calculate chunk boundaries
+    Main->>Rayon: Spawn parallel iterators
+    
+    par For each chunk
+        Rayon->>Chunk: process_chunk(data)
+        loop For each line
+            Chunk->>Chunk: Find semicolon (memchr)
+            Chunk->>Chunk: Extract station name
+            Chunk->>Chunk: Hash name (ahash)
+            Chunk->>Chunk: Parse temperature (inline)
+            Chunk->>Table: update(name, hash, value)
+        end
+        Chunk-->>Rayon: Return FastTable
+    end
+
+    Rayon->>Main: Reduce (merge all tables)
+    Main->>Main: Sort results
+    Main->>Main: Write to stdout
+```
+
+## Core Components
+
+### 1. StationStats
+
+Stores aggregated statistics for each weather station:
+
+```rust
+struct StationStats<'a> {
+    name: &'a [u8],  // Reference to mmap (zero-copy)
+    hash: u64,       // Cached hash for fast comparison
+    min: i32,        // Minimum temp (scaled by 10)
+    max: i32,        // Maximum temp (scaled by 10)
+    sum: i64,        // Sum for average calculation
+    count: u32,      // Number of readings
+}
+```
+
+### 2. FastTable
+
+Custom hash table optimized for this workload:
+
+```mermaid
+flowchart LR
+    subgraph FastTable["FastTable (16,384 slots)"]
+        direction TB
+        S0["Slot 0: None"]
+        S1["Slot 1: Some(Stats)"]
+        S2["Slot 2: None"]
+        S3["Slot 3: Some(Stats)"]
+        SN["..."]
+    end
+
+    H[hash & MASK] --> |index| FastTable
+    
+    subgraph Probing["Linear Probing"]
+        P1["1. Check slot[idx]"]
+        P2["2. If collision: idx = (idx+1) & MASK"]
+        P3["3. Repeat until match or empty"]
+    end
+```
+
+**Key features:**
+- **Size:** 16,384 slots (power of 2 for fast modulo via bitmask)
+- **Collision resolution:** Linear probing
+- **Lookup:** O(1) average case
+
+### 3. Chunk Processing
+
+```mermaid
+flowchart LR
+    subgraph Input["Raw Bytes"]
+        D["London;15.2\nParis;-3.4\nTokyo;22.1\n..."]
+    end
+
+    subgraph Parse["Parsing Steps"]
+        S1["1. memchr(';')"]
+        S2["2. Extract name"]
+        S3["3. ahash(name)"]
+        S4["4. Parse temp (inline)"]
+    end
+
+    subgraph Update["Hash Table Update"]
+        U["FastTable.update()"]
+    end
+
+    D --> S1 --> S2 --> S3 --> S4 --> U
+```
+
+### 4. Temperature Parsing
+
+Optimized inline parser handles formats: `X.X`, `-X.X`, `XX.X`, `-XX.X`
+
+```mermaid
+flowchart TD
+    I[Input bytes after ';'] --> N{First byte == '-'?}
+    N -->|Yes| NEG[negative = true<br/>skip 1 byte]
+    N -->|No| POS[negative = false]
+    NEG --> F
+    POS --> F
+    F{Second byte == '.'?}
+    F -->|Yes| X1["X.X format<br/>d0*10 + d1"]
+    F -->|No| X2["XX.X format<br/>d0*100 + d1*10 + d2"]
+    X1 --> BR["Branchless negate:<br/>(value ^ -neg) + neg"]
+    X2 --> BR
+```
+
+## Chunk Boundary Alignment
+
+Each thread must process complete lines. Boundary alignment ensures no line is split:
+
+```mermaid
+flowchart LR
+    subgraph File["Memory-Mapped File"]
+        direction LR
+        B1["Chunk 1 boundary"]
+        B2["Chunk 2 boundary"]
+        B3["Chunk 3 boundary"]
+    end
+
+    subgraph Alignment["Alignment Strategy"]
+        A1["Thread 0: Start at 0"]
+        A2["Thread N: Find next '\\n' after boundary"]
+        A3["End: Find next '\\n' after chunk end"]
+    end
+
+    B1 --> A1
+    B2 --> A2
+    B3 --> A3
+```
+
+## Dependencies
+
+| Crate | Purpose |
+|-------|---------|
+| `memmap2` | Memory-mapped file I/O |
+| `rayon` | Data parallelism |
+| `ahash` | Fast hashing (AHash algorithm) |
+| `memchr` | SIMD-optimized byte search |
+
+## Build & Run
+
+```bash
+# Build with native CPU optimizations
+RUSTFLAGS="-C target-cpu=native" cargo build --release
+
+# Run (first run warms file cache)
+time ./target/release/onebrc > /dev/null
+time ./target/release/onebrc > /dev/null  # Use this timing
+```
+
+## Input Format
+
+```
+StationName;Temperature
+London;15.2
+Paris;-3.4
+Tokyo;22.1
+...
+```
+
+## Output Format
+
+```
+{Aadorf=-99.9/0.3/99.9, Aalen=-99.9/-0.4/99.9, ...}
+```
+
+Format: `StationName=min/avg/max` sorted alphabetically.
+
+## Optimization Techniques Used
+
+1. **Memory Mapping** - Zero-copy file access via `mmap`
+2. **Parallel Processing** - Work-stealing via Rayon
+3. **Custom Hash Table** - Optimized for fixed workload
+4. **Zero-Copy Strings** - Station names reference mmap directly
+5. **SIMD Search** - `memchr` uses SIMD for semicolon search
+6. **Inline Parsing** - Temperature parsed without function call overhead
+7. **Branchless Negation** - `(value ^ -neg_mask) + neg_mask`
+8. **Integer Arithmetic** - Temperatures scaled by 10 to avoid floats
+
+## Future Optimizations
+
+- [ ] SWAR (SIMD Within A Register) for multi-byte parsing
+- [ ] Prefetching hints for hash table access
+- [ ] Custom allocator for hash table entries
+- [ ] Vectorized newline detection

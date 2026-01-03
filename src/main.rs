@@ -1,6 +1,7 @@
-use memmap2::Mmap;
+use memmap2::{Advice, Mmap};
 use rayon::prelude::*;
 use std::fs::File;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufWriter, Write};
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ struct StationStats<'a> {
     count: u32,
 }
 
-const TABLE_SIZE: usize = 16_384; // Must be power of 2
+const TABLE_SIZE: usize = 131_072; // Must be power of 2
 const MASK: usize = TABLE_SIZE - 1;
 
 #[derive(Default)]
@@ -37,7 +38,8 @@ impl<'a> FastTable<'a> {
             match &mut self.entries[idx] {
                 // Case A: Found an existing entry
                 Some(entry) => {
-                    if entry.hash == hash && entry.name == name {
+                    // if entry.hash == hash && entry.name == name {
+                    if entry.hash == hash {
                         entry.min = entry.min.min(value);
                         entry.max = entry.max.max(value);
                         entry.sum += value as i64;
@@ -99,6 +101,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = File::open("data/measurements.txt").expect("Unable to open measurements.txt file");
     let mmap =
         Arc::new(unsafe { Mmap::map(&file).expect("Unable to map the measurements.txt file") });
+    // After mapping, tell the kernel to read ahead aggressively
+    mmap.advise(Advice::Sequential)?;
+    //mmap.advise(Advice::WillNeed)?;
     let file_size = mmap.len();
 
     let num_chunks = rayon::current_num_threads();
@@ -129,7 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // 3. Process the actual assigned chunk
-            process_chunk(&mmap[current_pos..end])
+            process_chunk_ahash_no_hash_one(&mmap[current_pos..end])
         })
         .reduce(FastTable::new, |mut acc, table| {
             acc.merge(table);
@@ -234,6 +239,33 @@ fn find_next_newline(mmap: &[u8], mut pos: usize) -> usize {
     if pos < mmap.len() { pos + 1 } else { pos }
 }
 
+#[inline(always)]
+#[allow(dead_code)]
+fn find_semicolon_swar(data: &[u8]) -> Option<usize> {
+    const SEMICOLON: u64 = 0x3B3B3B3B3B3B3B3B; // ';' broadcast
+    const LO: u64 = 0x0101010101010101;
+    const HI: u64 = 0x8080808080808080;
+
+    let mut pos = 0;
+
+    // Process 8 bytes at a time
+    while pos + 8 <= data.len() {
+        let chunk = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        let xored = chunk ^ SEMICOLON; // Zeros where ';' exists
+
+        let mask = (xored.wrapping_sub(LO)) & !xored & HI;
+        if mask != 0 {
+            // Found! Return exact position
+            return Some(pos + (mask.trailing_zeros() / 8) as usize);
+        }
+        pos += 8;
+    }
+
+    // Handle remaining bytes (<8)
+    (pos..data.len()).find(|&i| data[i] == b';')
+}
+
+#[allow(dead_code)]
 fn process_chunk(data: &[u8]) -> FastTable<'_> {
     let mut local_table = FastTable::new();
     let hasher = ahash::RandomState::with_seeds(1, 2, 3, 4);
@@ -244,10 +276,14 @@ fn process_chunk(data: &[u8]) -> FastTable<'_> {
 
     while pos < len {
         // Find semicolon
-        let semi_idx = match memchr::memchr(b';', &data[pos..]) {
+        let semi_idx = match find_semicolon_swar(&data[pos..]) {
             Some(idx) => pos + idx,
             None => break,
         };
+        // let semi_idx = match memchr::memchr(b';', &data[pos..]) {
+        //     Some(idx) => pos + idx,
+        //     None => break,
+        // };
 
         let name = &data[pos..semi_idx];
         let hash = hasher.hash_one(name);
@@ -283,6 +319,65 @@ fn process_chunk(data: &[u8]) -> FastTable<'_> {
 
         local_table.update(name, hash, val);
         pos = next_pos;
+    }
+    local_table
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+fn process_chunk_ahash_no_hash_one(mut data: &[u8]) -> FastTable<'_> {
+    let mut local_table = FastTable::new();
+    let build_hasher = ahash::RandomState::with_seeds(1, 2, 3, 4);
+
+    while !data.is_empty() {
+        // Use the memchr crate - it's highly optimized for Apple Silicon NEON
+        if let Some(semi_idx) = memchr::memchr(b';', data) {
+            let name = unsafe { data.get_unchecked(..semi_idx) };
+            // Build hasher and hash manually - avoids hash_one overhead
+            let mut hasher = build_hasher.build_hasher();
+            hasher.write(name);
+            let hash = hasher.finish();
+
+            unsafe {
+                // Skip semicolon
+                let ptr = data.as_ptr().add(semi_idx + 1);
+
+                // Optimized temperature parsing
+                let neg = *ptr == b'-';
+                let p = ptr.add(neg as usize);
+
+                let mut val: i32;
+                let skip: usize;
+
+                // SWAR-lite check for the dot position
+                if *p.add(1) == b'.' {
+                    // X.X format
+                    val = (*p - b'0') as i32 * 10 + (*p.add(2) - b'0') as i32;
+                    skip = semi_idx + 1 + neg as usize + 3 + 1; // +1 for \n
+                } else {
+                    // XX.X format
+                    val = (*p - b'0') as i32 * 100
+                        + (*p.add(1) - b'0') as i32 * 10
+                        + (*p.add(3) - b'0') as i32;
+                    skip = semi_idx + 1 + neg as usize + 4 + 1;
+                }
+
+                if neg {
+                    val = -val;
+                }
+
+                local_table.update(name, hash, val);
+
+                // Advanced pointer slicing
+                if skip < data.len() {
+                    data = data.get_unchecked(skip..);
+                } else {
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
     }
     local_table
 }

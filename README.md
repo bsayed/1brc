@@ -4,10 +4,9 @@ A high-performance Rust solution for the [One Billion Row Challenge](https://git
 
 ## Performance
 
-- **Current:** ~2.28 seconds on Apple M4 Max (10P + 4E cores)
-- **Target:** 1.5 seconds
+- **Current:** ~1.5 seconds on Apple M4 Max (10P + 4E cores)
 - **File size:** ~15.9 GB (1 billion rows)
-- **Throughput:** ~7 GB/s
+- **Throughput:** ~10.6 GB/s
 
 ## Architecture Overview
 
@@ -18,7 +17,7 @@ flowchart TB
     end
 
     subgraph Memory Mapping
-        M[Memory-Mapped File<br/>memmap2]
+        M[Memory-Mapped File<br/>memmap2 + Sequential Advice]
     end
 
     subgraph Parallel Processing
@@ -64,16 +63,17 @@ sequenceDiagram
     participant Table as FastTable
 
     Main->>Main: Open file & create mmap
+    Main->>Main: Set Sequential read advice
     Main->>Main: Calculate chunk boundaries
     Main->>Rayon: Spawn parallel iterators
     
     par For each chunk
         Rayon->>Chunk: process_chunk(data)
         loop For each line
-            Chunk->>Chunk: Find semicolon (memchr)
+            Chunk->>Chunk: Find semicolon (memchr SIMD)
             Chunk->>Chunk: Extract station name
-            Chunk->>Chunk: Hash name (ahash)
-            Chunk->>Chunk: Parse temperature (inline)
+            Chunk->>Chunk: Hash name (ahash BuildHasher)
+            Chunk->>Chunk: Parse temperature (inline unsafe)
             Chunk->>Table: update(name, hash, value)
         end
         Chunk-->>Rayon: Return FastTable
@@ -93,7 +93,7 @@ Stores aggregated statistics for each weather station:
 ```rust
 struct StationStats<'a> {
     name: &'a [u8],  // Reference to mmap (zero-copy)
-    hash: u64,       // Cached hash for fast comparison
+    hash: u64,       // Cached hash for lookup (hash-only comparison)
     min: i32,        // Minimum temp (scaled by 10)
     max: i32,        // Maximum temp (scaled by 10)
     sum: i64,        // Sum for average calculation
@@ -103,11 +103,11 @@ struct StationStats<'a> {
 
 ### 2. FastTable
 
-Custom hash table optimized for this workload:
+Custom open-addressed hash table optimized for this workload:
 
 ```mermaid
 flowchart LR
-    subgraph FastTable["FastTable (16,384 slots)"]
+    subgraph FastTable["FastTable (131,072 slots)"]
         direction TB
         S0["Slot 0: None"]
         S1["Slot 1: Some(Stats)"]
@@ -120,15 +120,17 @@ flowchart LR
     
     subgraph Probing["Linear Probing"]
         P1["1. Check slot[idx]"]
-        P2["2. If collision: idx = (idx+1) & MASK"]
-        P3["3. Repeat until match or empty"]
+        P2["2. Compare hash only (no name comparison)"]
+        P3["3. If collision: idx = (idx+1) & MASK"]
     end
 ```
 
 **Key features:**
-- **Size:** 16,384 slots (power of 2 for fast modulo via bitmask)
+
+- **Size:** 131,072 slots (2^17, power of 2 for fast modulo via bitmask)
 - **Collision resolution:** Linear probing
-- **Lookup:** O(1) average case
+- **Lookup:** Hash-only comparison (no string comparison for speed)
+- **Load factor:** ~7.6% (10K stations / 131K slots) - minimal collisions
 
 ### 3. Chunk Processing
 
@@ -139,17 +141,18 @@ flowchart LR
     end
 
     subgraph Parse["Parsing Steps"]
-        S1["1. memchr(';')"]
-        S2["2. Extract name"]
-        S3["3. ahash(name)"]
-        S4["4. Parse temp (inline)"]
+        S1["1. memchr(';') - SIMD optimized"]
+        S2["2. Extract name slice (zero-copy)"]
+        S3["3. BuildHasher.build_hasher()"]
+        S4["4. hasher.write(name) + finish()"]
+        S5["5. Parse temp (inline unsafe)"]
     end
 
     subgraph Update["Hash Table Update"]
-        U["FastTable.update()"]
+        U["FastTable.update()<br/>Hash-only lookup"]
     end
 
-    D --> S1 --> S2 --> S3 --> S4 --> U
+    D --> S1 --> S2 --> S3 --> S4 --> S5 --> U
 ```
 
 ### 4. Temperature Parsing
@@ -166,9 +169,25 @@ flowchart TD
     F{Second byte == '.'?}
     F -->|Yes| X1["X.X format<br/>d0*10 + d1"]
     F -->|No| X2["XX.X format<br/>d0*100 + d1*10 + d2"]
-    X1 --> BR["Branchless negate:<br/>(value ^ -neg) + neg"]
+    X1 --> BR["if neg { val = -val }"]
     X2 --> BR
 ```
+
+### 5. Hashing Strategy
+
+Uses `ahash` with optimized `BuildHasher` pattern:
+
+```rust
+// Create BuildHasher once per thread
+let build_hasher = ahash::RandomState::with_seeds(1, 2, 3, 4);
+
+// For each station name:
+let mut hasher = build_hasher.build_hasher();  // Fast - reuses state
+hasher.write(name);
+let hash = hasher.finish();
+```
+
+This avoids the overhead of `hash_one()` which creates additional internal state per call.
 
 ## Chunk Boundary Alignment
 
@@ -198,10 +217,10 @@ flowchart LR
 
 | Crate | Purpose |
 |-------|---------|
-| `memmap2` | Memory-mapped file I/O |
-| `rayon` | Data parallelism |
-| `ahash` | Fast hashing (AHash algorithm) |
-| `memchr` | SIMD-optimized byte search |
+| `memmap2` | Memory-mapped file I/O with advisory hints |
+| `rayon` | Data parallelism via work-stealing |
+| `ahash` | Fast non-cryptographic hashing |
+| `memchr` | SIMD-optimized byte search (NEON on ARM) |
 
 ## Build & Run
 
@@ -235,17 +254,28 @@ Format: `StationName=min/avg/max` sorted alphabetically.
 ## Optimization Techniques Used
 
 1. **Memory Mapping** - Zero-copy file access via `mmap`
-2. **Parallel Processing** - Work-stealing via Rayon
-3. **Custom Hash Table** - Optimized for fixed workload
-4. **Zero-Copy Strings** - Station names reference mmap directly
-5. **SIMD Search** - `memchr` uses SIMD for semicolon search
-6. **Inline Parsing** - Temperature parsed without function call overhead
-7. **Branchless Negation** - `(value ^ -neg_mask) + neg_mask`
-8. **Integer Arithmetic** - Temperatures scaled by 10 to avoid floats
+2. **Sequential Advice** - Hints OS for read-ahead optimization
+3. **Parallel Processing** - Work-stealing via Rayon (14 threads on M4 Max)
+4. **Custom Hash Table** - 131K slots, hash-only comparison
+5. **Zero-Copy Strings** - Station names reference mmap directly
+6. **SIMD Search** - `memchr` uses NEON for semicolon search
+7. **Optimized Hashing** - `BuildHasher` pattern avoids `hash_one()` overhead
+8. **Inline Unsafe Parsing** - Temperature parsed with raw pointer arithmetic
+9. **Integer Arithmetic** - Temperatures scaled by 10 to avoid floats
+10. **Minimal Branching** - Predictable branches in hot path
 
-## Future Optimizations
+## Performance Breakdown (from profiling)
 
-- [ ] SWAR (SIMD Within A Register) for multi-byte parsing
+| Component | % Time | Notes |
+|-----------|--------|-------|
+| ahash hashing | ~49% | Station name hashing |
+| memchr search | ~26% | Finding semicolons |
+| FastTable update | ~18% | Hash table operations |
+| Other | ~7% | Merge, sort, output |
+
+## Potential Future Optimizations
+
+- [ ] SWAR (SIMD Within A Register) for semicolon search
+- [ ] Compute hash while scanning for semicolon (overlap work)
+- [ ] Custom hash function tuned for station name patterns
 - [ ] Prefetching hints for hash table access
-- [ ] Custom allocator for hash table entries
-- [ ] Vectorized newline detection

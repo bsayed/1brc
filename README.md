@@ -17,7 +17,7 @@ flowchart TB
     end
 
     subgraph Memory Mapping
-        M[Memory-Mapped File<br/>memmap2 + Sequential Advice]
+        M[Memory-Mapped File<br/>mmap + Sequential Advice]
     end
 
     subgraph Parallel Processing
@@ -71,8 +71,8 @@ sequenceDiagram
         Rayon->>Chunk: process_chunk(data)
         loop For each line
             Chunk->>Chunk: Find semicolon (memchr SIMD)
-            Chunk->>Chunk: Extract station name
-            Chunk->>Chunk: Hash name (ahash BuildHasher)
+            Chunk->>Chunk: Extract station name (zero-copy)
+            Chunk->>Chunk: Hash name (xxHash3)
             Chunk->>Chunk: Parse temperature (inline unsafe)
             Chunk->>Table: update(name, hash, value)
         end
@@ -93,7 +93,7 @@ Stores aggregated statistics for each weather station:
 ```rust
 struct StationStats<'a> {
     name: &'a [u8],  // Reference to mmap (zero-copy)
-    hash: u64,       // Cached hash for lookup (hash-only comparison)
+    hash: u64,       // Cached hash for lookup
     min: i32,        // Minimum temp (scaled by 10)
     max: i32,        // Maximum temp (scaled by 10)
     sum: i64,        // Sum for average calculation
@@ -107,7 +107,7 @@ Custom open-addressed hash table optimized for this workload:
 
 ```mermaid
 flowchart LR
-    subgraph FastTable["FastTable (131,072 slots)"]
+    subgraph FastTable["FastTable (65,536 slots)"]
         direction TB
         S0["Slot 0: None"]
         S1["Slot 1: Some(Stats)"]
@@ -120,19 +120,19 @@ flowchart LR
     
     subgraph Probing["Linear Probing"]
         P1["1. Check slot[idx]"]
-        P2["2. Compare hash only (no name comparison)"]
+        P2["2. Compare hash only (fast)"]
         P3["3. If collision: idx = (idx+1) & MASK"]
     end
 ```
 
 **Key features:**
 
-- **Size:** 131,072 slots (2^17, power of 2 for fast modulo via bitmask)
+- **Size:** 65,536 slots (2^16, power of 2 for fast modulo via bitmask)
 - **Collision resolution:** Linear probing
 - **Lookup:** Hash-only comparison (no string comparison for speed)
-- **Load factor:** ~7.6% (10K stations / 131K slots) - minimal collisions
+- **Load factor:** ~15% (10K stations / 65K slots) - minimal collisions
 
-### 3. Chunk Processing
+### 3. Chunk Processing Pipeline
 
 ```mermaid
 flowchart LR
@@ -141,18 +141,17 @@ flowchart LR
     end
 
     subgraph Parse["Parsing Steps"]
-        S1["1. memchr(';') - SIMD optimized"]
-        S2["2. Extract name slice (zero-copy)"]
-        S3["3. BuildHasher.build_hasher()"]
-        S4["4. hasher.write(name) + finish()"]
-        S5["5. Parse temp (inline unsafe)"]
+        S1["1. memchr(';') - NEON SIMD"]
+        S2["2. Extract name slice"]
+        S3["3. xxh3_64(name)"]
+        S4["4. Parse temp (unsafe)"]
     end
 
     subgraph Update["Hash Table Update"]
         U["FastTable.update()<br/>Hash-only lookup"]
     end
 
-    D --> S1 --> S2 --> S3 --> S4 --> S5 --> U
+    D --> S1 --> S2 --> S3 --> S4 --> U
 ```
 
 ### 4. Temperature Parsing
@@ -172,22 +171,6 @@ flowchart TD
     X1 --> BR["if neg { val = -val }"]
     X2 --> BR
 ```
-
-### 5. Hashing Strategy
-
-Uses `ahash` with optimized `BuildHasher` pattern:
-
-```rust
-// Create BuildHasher once per thread
-let build_hasher = ahash::RandomState::with_seeds(1, 2, 3, 4);
-
-// For each station name:
-let mut hasher = build_hasher.build_hasher();  // Fast - reuses state
-hasher.write(name);
-let hash = hasher.finish();
-```
-
-This avoids the overhead of `hash_one()` which creates additional internal state per call.
 
 ## Chunk Boundary Alignment
 
@@ -219,7 +202,7 @@ flowchart LR
 |-------|---------|
 | `memmap2` | Memory-mapped file I/O with advisory hints |
 | `rayon` | Data parallelism via work-stealing |
-| `ahash` | Fast non-cryptographic hashing |
+| `xxhash-rust` | xxHash3 - fast non-cryptographic hashing |
 | `memchr` | SIMD-optimized byte search (NEON on ARM) |
 
 ## Build & Run
@@ -254,12 +237,12 @@ Format: `StationName=min/avg/max` sorted alphabetically.
 ## Optimization Techniques Used
 
 1. **Memory Mapping** - Zero-copy file access via `mmap`
-2. **Sequential Advice** - Hints OS for read-ahead optimization
+2. **Sequential Advice** - Kernel read-ahead optimization
 3. **Parallel Processing** - Work-stealing via Rayon (14 threads on M4 Max)
-4. **Custom Hash Table** - 131K slots, hash-only comparison
+4. **Custom Hash Table** - 65K slots, hash-only comparison
 5. **Zero-Copy Strings** - Station names reference mmap directly
 6. **SIMD Search** - `memchr` uses NEON for semicolon search
-7. **Optimized Hashing** - `BuildHasher` pattern avoids `hash_one()` overhead
+7. **xxHash3** - Fast hashing optimized for short strings
 8. **Inline Unsafe Parsing** - Temperature parsed with raw pointer arithmetic
 9. **Integer Arithmetic** - Temperatures scaled by 10 to avoid floats
 10. **Minimal Branching** - Predictable branches in hot path
@@ -268,14 +251,40 @@ Format: `StationName=min/avg/max` sorted alphabetically.
 
 | Component | % Time | Notes |
 |-----------|--------|-------|
-| ahash hashing | ~49% | Station name hashing |
-| memchr search | ~26% | Finding semicolons |
+| xxHash3 hashing | ~57% | Station name hashing |
+| memchr search | ~22% | Finding semicolons |
 | FastTable update | ~18% | Hash table operations |
-| Other | ~7% | Merge, sort, output |
+| Other | ~3% | Merge, sort, output |
 
-## Potential Future Optimizations
+## Hasher Comparison
+
+During development, multiple hash functions were tested:
+
+| Hasher | Time | Notes |
+|--------|------|-------|
+| **xxHash3** | ~1.5s | Winner - optimized for short strings |
+| ahash | ~1.5s | Similar performance, more complex API |
+| Highway | ~3.3s | Too much setup overhead for short strings |
+| FxHash | ~3.7s | Poor distribution caused collisions |
+
+## Code Structure
+
+```
+src/main.rs
+├── StationStats      - Per-station aggregated data
+├── FastTable         - Open-addressed hash table
+│   ├── new()         - Initialize with 65K slots
+│   ├── update()      - Insert/update station (hash-only lookup)
+│   ├── merge()       - Combine tables from parallel workers
+│   └── merge_entry() - Merge single entry
+├── main()            - Entry point, orchestrates parallel processing
+├── find_next_newline() - Chunk boundary alignment
+└── process_chunk()   - Core parsing loop (memchr + xxHash3 + parse)
+```
+
+## Future Optimizations
 
 - [ ] SWAR (SIMD Within A Register) for semicolon search
 - [ ] Compute hash while scanning for semicolon (overlap work)
-- [ ] Custom hash function tuned for station name patterns
 - [ ] Prefetching hints for hash table access
+- [ ] Custom allocator for hash table entries

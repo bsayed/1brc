@@ -3,11 +3,11 @@ name = "onebrc"
 version = "0.1.0"
 edition = "2024"
 
-# [profile.release]
-# debug = true
+[profile.release]
+debug = true
 
 [dependencies]
-ahash = "0.8.12"
 memchr = "2.7.6"
 memmap2 = "0.9.9"
 rayon = "1.11.0"
+xxhash-rust = { version = "0.8.15", features = ["xxh3"] }

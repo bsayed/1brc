@@ -282,9 +282,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Convert name bytes to UTF-8 string
         let name = std::str::from_utf8(e.name).map_err(|e| e.to_string())?;
 
-        // Calculate average: sum/count, then scale back to original units
-        // round() ensures correct rounding to 1 decimal place
-        let avg = (e.sum as f64 / e.count as f64).round() / 10.0;
+        let avg = rounded_mean(e.sum, e.count);
 
         write!(
             writer,
@@ -297,6 +295,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     writeln!(writer, "}}")?;
     Ok(())
+}
+
+/// Round the mean in tenths, breaking ties toward positive infinity like Java Math.round.
+fn rounded_mean(sum: i64, count: u32) -> f64 {
+    let count = i64::from(count);
+    // Euclidean division rounds down even for negative sums. Adding half
+    // the count first rounds to nearest and keeps a rounded zero positive.
+    (sum + count / 2).div_euclid(count) as f64 / 10.0
 }
 
 /// Finds the position immediately after the next newline character.
@@ -433,4 +439,24 @@ fn process_chunk(mut data: &[u8]) -> FastTable<'_> {
         }
     }
     local_table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rounded_mean;
+
+    #[test]
+    fn ties_round_toward_positive_infinity() {
+        assert_eq!(rounded_mean(-21, 2), -1.0);
+        assert_eq!(rounded_mean(21, 2), 1.1);
+        assert_eq!(format!("{:.1}", rounded_mean(-1, 2)), "0.0");
+    }
+
+    #[test]
+    fn odd_counts_round_to_nearest_without_negative_zero() {
+        assert_eq!(format!("{:.1}", rounded_mean(-1, 3)), "0.0");
+        assert_eq!(rounded_mean(-2, 3), -0.1);
+        assert_eq!(rounded_mean(1, 3), 0.0);
+        assert_eq!(rounded_mean(2, 3), 0.1);
+    }
 }

@@ -284,7 +284,53 @@ src/main.rs
 
 ## Future Optimizations
 
-- [ ] SWAR (SIMD Within A Register) for semicolon search
-- [ ] Compute hash while scanning for semicolon (overlap work)
+- [x] Evaluate fused SWAR semicolon search and hashing (results below)
 - [ ] Prefetching hints for hash table access
 - [ ] Custom allocator for hash table entries
+
+### Fused station scanning and hashing proposal
+
+**Recommendation:** Keep `memchr` and xxHash3. In a temporary prototype,
+the fused scanner showed no clear speedup with hash-only lookups and was
+about 9% slower with station-name checks.
+
+| Lookup policy | memchr + xxHash3 | Fused SWAR + rolling hash |
+| --- | ---: | ---: |
+| Hash only | 0.986 s | 0.990 s |
+| Hash and station name | 1.360 s | 1.489 s |
+
+Each row compares variants in the same benchmark session on an Apple M5 Pro
+with Rust 1.97.1 and `-C target-cpu=native` in release mode. Times are median
+wall times over five runs after one warm-up, rotating execution order.
+The Python generator produced 1,000,000,000 rows (15,882,441,604 bytes,
+8,873 distinct names). All variants matched an independent implementation
+using a standard HashMap keyed by station name. Hash-only lookup can still
+merge distinct names on other inputs if their full 64-bit hashes match.
+
+Test a helper `scan_station(data: &[u8]) -> Option<(usize, u64)>` in
+`process_chunk`. Return the semicolon offset and a station hash together.
+The current `memchr` and xxHash3 calls account for about 79% of the
+profile above. A single pass could save work, but the extra arithmetic
+may cost more than rereading a short name already in cache.
+
+1. Read complete 8-byte words with `chunks_exact(8)` and `u64::from_le_bytes`.
+   XOR each word with `0x3b3b3b3b3b3b3b3b` to turn semicolons into zero bytes.
+   For the resulting word `x`, compute
+   `x.wrapping_sub(0x0101010101010101) & !x & 0x8080808080808080`.
+2. If the mask is zero, mix the whole word into a running hash. Start
+   with seed `0x9e3779b97f4a7c15` and use `(h ^ word).rotate_left(5).wrapping_mul(0x517cc1b727220a95)`.
+   This changes the hash function. Keep xxHash3 as the benchmark baseline.
+3. Otherwise, `mask.trailing_zeros() / 8` gives the first delimiter's byte
+   index within the word. Mix only the preceding bytes, zero-padded,
+   then mix the total name length. Scan the final short slice byte by byte
+   using the same padding rule. Return `None` if no delimiter exists.
+4. Compare station bytes on matching hashes in both benchmark variants.
+   Probe onward for unequal names. A full hash collision must never combine
+   two stations. Also time the unchanged binary to measure the net effect.
+
+Check offsets against `memchr` and results against a name-keyed reference.
+Cover UTF-8, lengths 1 through 100 bytes, every delimiter alignment, short
+tails, and the same name followed by different temperatures. Force a hash
+collision in a table test. Compare median wall time over at least five
+warm runs per variant with identical data, build flags, and thread count.
+Record probe counts separately to spot clustering in the low 16 hash bits.

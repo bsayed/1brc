@@ -94,6 +94,10 @@ Stores aggregated statistics for each weather station:
 struct StationStats<'a> {
     name: &'a [u8],  // Reference to mmap (zero-copy)
     hash: u64,       // Cached hash for lookup
+    stats: Stats,
+}
+
+struct Stats {
     min: i32,        // Minimum temp (scaled by 10)
     max: i32,        // Maximum temp (scaled by 10)
     sum: i64,        // Sum for average calculation
@@ -278,9 +282,14 @@ src/main.rs
 │   ├── merge()       - Combine tables from parallel workers
 │   └── merge_entry() - Merge single entry
 ├── main()            - Entry point, orchestrates parallel processing
-├── find_next_newline() - Chunk boundary alignment
 └── process_chunk()   - Core parsing loop (memchr + xxHash3 + parse)
 ```
+
+## Verification
+
+Run `./verification/check.sh` for the Verus proofs, Rust regression tests
+and P model checks. See [VERIFICATION.md](VERIFICATION.md) for tool versions,
+the expected hash collision counterexample and the limits of the proofs.
 
 ## Future Optimizations
 

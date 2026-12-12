@@ -25,6 +25,9 @@
 //! - ~1.5 seconds on Apple M4 Max (10P + 4E cores)
 //! - ~10.6 GB/s throughput for 15.9 GB file
 
+mod verified;
+use verified::{Stats, chunk_bounds};
+
 use memmap2::{Advice, Mmap};
 use rayon::prelude::*;
 use std::fs::File;
@@ -45,14 +48,7 @@ struct StationStats<'a> {
     name: &'a [u8],
     /// Cached hash value for fast lookup (xxHash3)
     hash: u64,
-    /// Minimum temperature (scaled by 10)
-    min: i32,
-    /// Maximum temperature (scaled by 10)
-    max: i32,
-    /// Sum of all temperatures for average calculation (scaled by 10)
-    sum: i64,
-    /// Number of temperature readings
-    count: u32,
+    stats: Stats,
 }
 
 /// Hash table size - must be a power of 2 for fast modulo via bitmask.
@@ -70,21 +66,8 @@ const MASK: usize = TABLE_SIZE - 1;
 ///
 /// - **Open addressing with linear probing**: Cache-friendly for sequential access
 /// - **Hash-only comparison**: In `update()`, we only compare hashes, not names.
-///   This is safe because:
-///   1. xxHash3 has excellent distribution
-///   2. With 65K slots and 10K stations, collision probability is negligible
-///   3. Each thread has its own table, further reducing collision chance
-/// - **`Option<StationStats>`**: Uses discriminant for empty slot detection
-///
-/// ## Memory Layout
-///
-/// Each entry is approximately 48 bytes:
-/// - `name`: 16 bytes (ptr + len)
-/// - `hash`: 8 bytes
-/// - `min`/`max`: 4 bytes each
-/// - `sum`: 8 bytes
-/// - `count`: 4 bytes
-/// - `Option` discriminant + padding: ~4 bytes
+///   Distinct station names must have distinct full hashes within a chunk.
+/// - Empty slots are represented by `None`.
 ///
 /// Total table size: ~3 MB (65,536 × 48 bytes)
 #[derive(Default)]
@@ -115,13 +98,8 @@ impl<'a> FastTable<'a> {
     /// - Hash-only comparison avoids expensive byte-by-byte name comparison
     /// - Branch prediction works well since most calls hit existing entries
     ///
-    /// ## Safety
-    ///
-    /// The hash-only comparison assumes no hash collisions for different names.
-    /// This is acceptable because:
-    /// - xxHash3 has 64-bit output with excellent distribution
-    /// - Only ~10K unique station names exist
-    /// - Probability of collision: ~10K² / 2^64 ≈ 0 (negligible)
+    /// Two distinct names with the same full hash in a chunk will be
+    /// combined irreversibly. See the tcCollision model in verification/p.
     #[inline(always)]
     pub fn update(&mut self, name: &'a [u8], hash: u64, value: i32) {
         let mut idx = (hash as usize) & MASK;
@@ -130,12 +108,8 @@ impl<'a> FastTable<'a> {
             match &mut self.entries[idx] {
                 Some(entry) => {
                     // Hash-only comparison for speed (no name comparison)
-                    // Safe due to xxHash3's excellent collision resistance
                     if entry.hash == hash {
-                        entry.min = entry.min.min(value);
-                        entry.max = entry.max.max(value);
-                        entry.sum += value as i64;
-                        entry.count += 1;
+                        entry.stats = entry.stats.combine(Stats::single(value));
                         return;
                     }
                     // Hash collision - use linear probing
@@ -146,10 +120,7 @@ impl<'a> FastTable<'a> {
                     self.entries[idx] = Some(StationStats {
                         hash,
                         name,
-                        min: value,
-                        max: value,
-                        sum: value as i64,
-                        count: 1,
+                        stats: Stats::single(value),
                     });
                     return;
                 }
@@ -160,8 +131,7 @@ impl<'a> FastTable<'a> {
     /// Merges another table into this one.
     ///
     /// Called during the reduce phase to combine per-thread results.
-    /// Unlike `update()`, this uses both hash AND name comparison because
-    /// different threads may have assigned different slots to the same station.
+    /// Unlike `update()`, this distinguishes colliding names across tables.
     pub fn merge(&mut self, other: FastTable<'a>) {
         for other_entry in other.entries.into_iter().flatten() {
             self.merge_entry(other_entry);
@@ -170,8 +140,7 @@ impl<'a> FastTable<'a> {
 
     /// Merges a single entry into this table.
     ///
-    /// Uses hash + name comparison to handle the case where the same station
-    /// may be at different indices in different tables.
+    /// Probe past distinct names even if their full hashes match.
     fn merge_entry(&mut self, incoming: StationStats<'a>) {
         let mut idx = (incoming.hash as usize) & MASK;
         loop {
@@ -179,10 +148,7 @@ impl<'a> FastTable<'a> {
                 Some(existing) => {
                     // Full comparison needed during merge phase
                     if existing.hash == incoming.hash && existing.name == incoming.name {
-                        existing.min = existing.min.min(incoming.min);
-                        existing.max = existing.max.max(incoming.max);
-                        existing.sum += incoming.sum;
-                        existing.count += incoming.count;
+                        existing.stats = existing.stats.combine(incoming.stats);
                         return;
                     }
                     idx = (idx + 1) & MASK;
@@ -222,40 +188,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Hint to the kernel that we'll read sequentially
     // This enables read-ahead prefetching, significantly improving I/O performance
     mmap.advise(Advice::Sequential)?;
-    let file_size = mmap.len();
 
     // Divide work among available CPU threads
     let num_chunks = rayon::current_num_threads();
-    let chunk_size = file_size / num_chunks;
 
     // Parallel map-reduce: each thread processes its chunk independently
     let all_stations: FastTable = (0..num_chunks)
         .into_par_iter()
         .map(|i| {
-            let start = i * chunk_size;
-            let mut end = if i == num_chunks - 1 {
-                file_size
-            } else {
-                (i + 1) * chunk_size
-            };
-
-            // Align chunk boundaries to line endings to avoid splitting lines
-            // Thread 0 starts at byte 0 (beginning of file)
-            // Other threads find the next newline after their start position
-            let current_pos = if i == 0 {
-                0
-            } else {
-                find_next_newline(&mmap, start)
-            };
-
-            // Extend end to include the complete last line
-            // (Last thread already processes to file end)
-            if i != num_chunks - 1 {
-                end = find_next_newline(&mmap, end);
-            }
-
-            // Process this thread's chunk
-            process_chunk(&mmap[current_pos..end])
+            let (start, end) = chunk_bounds(&mmap, num_chunks, i);
+            process_chunk(&mmap[start..end])
         })
         // Reduce: merge all per-thread tables into one
         .reduce(FastTable::new, |mut acc, table| {
@@ -282,48 +224,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Convert name bytes to UTF-8 string
         let name = std::str::from_utf8(e.name).map_err(|e| e.to_string())?;
 
-        let avg = rounded_mean(e.sum, e.count);
+        let avg = e.stats.mean() as f64 / 10.0;
 
         write!(
             writer,
             "{}={:.1}/{:.1}/{:.1}",
             name,
-            e.min as f64 / 10.0,
+            e.stats.min as f64 / 10.0,
             avg,
-            e.max as f64 / 10.0,
+            e.stats.max as f64 / 10.0,
         )?;
     }
     writeln!(writer, "}}")?;
     Ok(())
-}
-
-/// Round the mean in tenths, breaking ties toward positive infinity like Java Math.round.
-fn rounded_mean(sum: i64, count: u32) -> f64 {
-    let count = i64::from(count);
-    // Euclidean division rounds down even for negative sums. Adding half
-    // the count first rounds to nearest and keeps a rounded zero positive.
-    (sum + count / 2).div_euclid(count) as f64 / 10.0
-}
-
-/// Finds the position immediately after the next newline character.
-///
-/// Used to align chunk boundaries to line endings, ensuring each thread
-/// processes complete lines only.
-///
-/// # Arguments
-///
-/// * `mmap` - The memory-mapped file data
-/// * `pos` - Starting position to search from
-///
-/// # Returns
-///
-/// Position of the byte immediately after the newline, or `pos` if at end of file.
-#[inline(always)]
-fn find_next_newline(mmap: &[u8], mut pos: usize) -> usize {
-    while pos < mmap.len() && mmap[pos] != b'\n' {
-        pos += 1;
-    }
-    if pos < mmap.len() { pos + 1 } else { pos }
 }
 
 /// Processes a chunk of the input file, building a local hash table.
@@ -443,7 +356,68 @@ fn process_chunk(mut data: &[u8]) -> FastTable<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::rounded_mean;
+    use super::{Stats, chunk_bounds, process_chunk};
+
+    fn rounded_mean(sum: i64, count: u32) -> f64 {
+        Stats {
+            min: -999,
+            max: 999,
+            sum,
+            count,
+        }
+        .mean() as f64
+            / 10.0
+    }
+
+    #[test]
+    fn boundaries_partition_complete_rows() {
+        for data in [
+            b"".as_slice(),
+            b"A;1.0\n",
+            "É;-3.0\nB;22.5\nA;0.1".as_bytes(),
+        ] {
+            for n in 1..=data.len() + 3 {
+                let mut cursor = 0;
+                for i in 0..n {
+                    let (a, b) = chunk_bounds(data, n, i);
+                    assert_eq!(a, cursor);
+                    assert!(a <= b && b <= data.len());
+                    assert!(b == data.len() || data[b - 1] == b'\n');
+                    cursor = b;
+                }
+                assert_eq!(cursor, data.len());
+            }
+        }
+    }
+
+    #[test]
+    fn merge_combines_local_updates_by_name() {
+        let mut table = process_chunk(b"A;-99.9\nB;1.0\nA;0.0\n");
+        table.merge(process_chunk(b"A;99.9\n"));
+        let a = table
+            .entries
+            .iter()
+            .flatten()
+            .find(|e| e.name == b"A")
+            .unwrap()
+            .stats;
+        assert_eq!((a.min, a.max, a.sum, a.count), (-999, 999, 0, 3));
+    }
+
+    #[test]
+    fn billion_readings_at_the_temperature_limits() {
+        for value in [-999, 999] {
+            let half = Stats {
+                min: value,
+                max: value,
+                sum: i64::from(value) * 500_000_000,
+                count: 500_000_000,
+            };
+            let all = half.combine(half);
+            assert_eq!(all.count, 1_000_000_000);
+            assert_eq!(all.mean(), i64::from(value));
+        }
+    }
 
     #[test]
     fn ties_round_toward_positive_infinity() {

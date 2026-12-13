@@ -1,0 +1,19 @@
+name: Rust
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Check the example in the README
+        run: |
+          printf 'London;12.0\nParis;-3.4\nLondon;15.2\n' > data/measurements.txt
+          test "$(target/release/onebrc)" = '{London=12.0/13.6/15.2, Paris=-3.4/-3.4/-3.4}'

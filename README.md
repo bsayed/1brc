@@ -1,345 +1,160 @@
-# One Billion Row Challenge (1BRC) - Rust Implementation
+# One Billion Row Challenge in Rust
 
-A high-performance Rust solution for the [One Billion Row Challenge](https://github.com/gunnarmorling/1brc), designed to process 1 billion temperature measurements as fast as possible.
+[![Rust build and tests](https://github.com/bsayed/1brc/actions/workflows/build.yml/badge.svg)](https://github.com/bsayed/1brc/actions/workflows/build.yml)
+[![Verus and P](https://github.com/bsayed/1brc/actions/workflows/verification.yml/badge.svg)](https://github.com/bsayed/1brc/actions/workflows/verification.yml)
+
+**One billion readings in 1.062 seconds** on an 18-core Apple M5 Pro,
+using a warm file cache. The program reads station names and temperatures,
+then prints each station's minimum, mean and maximum in name order.
+
+This [1BRC](https://github.com/gunnarmorling/1brc) solution uses a simple
+map and reduce. Each worker reads a slice of the file and updates its
+own table. Rayon then merges those tables.
+No worker locks a shared table, and the same `Stats::combine` function
+handles both a single reading and a whole chunk's worth of readings.
+
+**Three `unsafe` blocks, all in two functions.** One maps the file.
+The other two borrow a station name and parse the temperature. The
+custom hash table, chunk boundaries, arithmetic and parallel reduction
+all use safe Rust. [Review the three blocks](docs/architecture.md#what-needs-a-safety-review).
 
 ## Performance
 
-- **Current:** ~1.5 seconds on Apple M4 Max (10P + 4E cores)
-- **File size:** ~15.9 GB (1 billion rows)
-- **Throughput:** ~10.6 GB/s
+| Measurement | Result |
+| --- | ---: |
+| Input | 1,000,000,000 rows · 15.88 GB |
+| Distinct stations | 8,873 |
+| Median of five warm runs | **1.062 s** |
+| Range | 1.027–1.066 s |
+| Throughput | 942 million rows/s · 14.96 GB/s |
 
-## Architecture Overview
+Measured at [fae8152](https://github.com/bsayed/1brc/commit/fae8152)
+with Rust 1.97.1 and native CPU optimizations. The timing includes
+startup, merging, sorting and writing the result. It excludes data
+generation and compilation. A first read from storage can take longer.
 
-```mermaid
-flowchart TB
-    subgraph Input
-        F[measurements.txt<br/>15.9 GB]
-    end
+[Reproduce the benchmark](docs/benchmarks.md) · [Compare five revisions](docs/optimization-history.md)
 
-    subgraph Memory Mapping
-        M[Memory-Mapped File<br/>mmap + Sequential Advice]
-    end
+## Quick start
 
-    subgraph Parallel Processing
-        C1[Chunk 1]
-        C2[Chunk 2]
-        C3[Chunk ...]
-        CN[Chunk N]
-    end
+Use a recent stable Rust toolchain with Rust 2024 support on macOS or
+Linux. Python 3 is only needed to generate a large input.
 
-    subgraph Per-Thread Processing
-        P1[FastTable 1]
-        P2[FastTable 2]
-        P3[FastTable ...]
-        PN[FastTable N]
-    end
-
-    subgraph Merge Phase
-        R[Reduce/Merge<br/>All FastTables]
-    end
-
-    subgraph Output
-        S[Sort by Station Name]
-        O[Formatted Output<br/>stdout]
-    end
-
-    F --> M
-    M --> C1 & C2 & C3 & CN
-    C1 --> P1
-    C2 --> P2
-    C3 --> P3
-    CN --> PN
-    P1 & P2 & P3 & PN --> R
-    R --> S --> O
+```sh
+git clone https://github.com/bsayed/1brc.git
+cd 1brc
+RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
 ```
 
-## Data Flow
+Try three rows first. This example runs in a temporary directory and
+leaves any existing benchmark file alone.
 
-```mermaid
-sequenceDiagram
-    participant Main
-    participant Rayon as Rayon ThreadPool
-    participant Chunk as Chunk Processor
-    participant Table as FastTable
-
-    Main->>Main: Open file & create mmap
-    Main->>Main: Set Sequential read advice
-    Main->>Main: Calculate chunk boundaries
-    Main->>Rayon: Spawn parallel iterators
-    
-    par For each chunk
-        Rayon->>Chunk: process_chunk(data)
-        loop For each line
-            Chunk->>Chunk: Find semicolon (memchr SIMD)
-            Chunk->>Chunk: Extract station name (zero-copy)
-            Chunk->>Chunk: Hash name (xxHash3)
-            Chunk->>Chunk: Parse temperature (inline unsafe)
-            Chunk->>Table: update(name, hash, value)
-        end
-        Chunk-->>Rayon: Return FastTable
-    end
-
-    Rayon->>Main: Reduce (merge all tables)
-    Main->>Main: Sort results
-    Main->>Main: Write to stdout
+```sh
+bin="$PWD/target/release/onebrc"
+(
+  cd "$(mktemp -d)" || exit 1
+  mkdir data
+  printf 'London;12.0\nParis;-3.4\nLondon;15.2\n' > data/measurements.txt
+  "$bin"
+)
 ```
 
-## Core Components
-
-### 1. StationStats
-
-Stores aggregated statistics for each weather station:
-
-```rust
-struct StationStats<'a> {
-    name: &'a [u8],  // Reference to mmap (zero-copy)
-    hash: u64,       // Cached hash for lookup
-    stats: Stats,
-}
-
-struct Stats {
-    min: i32,        // Minimum temp (scaled by 10)
-    max: i32,        // Maximum temp (scaled by 10)
-    sum: i64,        // Sum for average calculation
-    count: u32,      // Number of readings
-}
+```text
+{London=12.0/13.6/15.2, Paris=-3.4/-3.4/-3.4}
 ```
 
-### 2. FastTable
+For the full challenge, allow about 16 GB for the input. The generator
+**overwrites** `data/measurements.txt`. Skip the first command if you
+already have a file. Never regenerate it while the program is running.
 
-Custom open-addressed hash table optimized for this workload:
-
-```mermaid
-flowchart LR
-    subgraph FastTable["FastTable (65,536 slots)"]
-        direction TB
-        S0["Slot 0: None"]
-        S1["Slot 1: Some(Stats)"]
-        S2["Slot 2: None"]
-        S3["Slot 3: Some(Stats)"]
-        SN["..."]
-    end
-
-    H[hash & MASK] --> |index| FastTable
-    
-    subgraph Probing["Linear Probing"]
-        P1["1. Check slot[idx]"]
-        P2["2. Compare hash only (fast)"]
-        P3["3. If collision: idx = (idx+1) & MASK"]
-    end
+```sh
+(cd data && python3 create_measurements.py 1_000_000_000)
+time ./target/release/onebrc > /dev/null
 ```
 
-**Key features:**
-
-- **Size:** 65,536 slots (2^16, power of 2 for fast modulo via bitmask)
-- **Collision resolution:** Linear probing
-- **Lookup:** Hash-only comparison (no string comparison for speed)
-- **Load factor:** ~15% (10K stations / 65K slots) - minimal collisions
-
-### 3. Chunk Processing Pipeline
-
-```mermaid
-flowchart LR
-    subgraph Input["Raw Bytes"]
-        D["London;15.2\nParis;-3.4\nTokyo;22.1\n..."]
-    end
-
-    subgraph Parse["Parsing Steps"]
-        S1["1. memchr(';') - NEON SIMD"]
-        S2["2. Extract name slice"]
-        S3["3. xxh3_64(name)"]
-        S4["4. Parse temp (unsafe)"]
-    end
-
-    subgraph Update["Hash Table Update"]
-        U["FastTable.update()<br/>Hash-only lookup"]
-    end
-
-    D --> S1 --> S2 --> S3 --> S4 --> U
-```
-
-### 4. Temperature Parsing
-
-Optimized inline parser handles formats: `X.X`, `-X.X`, `XX.X`, `-XX.X`
+## How it works
 
 ```mermaid
 flowchart TD
-    I[Input bytes after ';'] --> N{First byte == '-'?}
-    N -->|Yes| NEG[negative = true<br/>skip 1 byte]
-    N -->|No| POS[negative = false]
-    NEG --> F
-    POS --> F
-    F{Second byte == '.'?}
-    F -->|Yes| X1["X.X format<br/>d0*10 + d1"]
-    F -->|No| X2["XX.X format<br/>d0*100 + d1*10 + d2"]
-    X1 --> BR["if neg { val = -val }"]
-    X2 --> BR
+    A[Map the file once] --> B[Align cuts to complete rows]
+    B --> C[Local table A]
+    B --> D[Local table B]
+    C --> E[Merge station statistics]
+    D --> E
+    E --> F[Sort names and print]
 ```
 
-## Chunk Boundary Alignment
+Two chunks are shown here. The program creates one per Rayon pool thread.
+The parallel computation in [main.rs](src/main.rs) fits in a few lines.
 
-Each thread must process complete lines. Boundary alignment ensures no line is split:
-
-```mermaid
-flowchart LR
-    subgraph File["Memory-Mapped File"]
-        direction LR
-        B1["Chunk 1 boundary"]
-        B2["Chunk 2 boundary"]
-        B3["Chunk 3 boundary"]
-    end
-
-    subgraph Alignment["Alignment Strategy"]
-        A1["Thread 0: Start at 0"]
-        A2["Thread N: Find next '\\n' after boundary"]
-        A3["End: Find next '\\n' after chunk end"]
-    end
-
-    B1 --> A1
-    B2 --> A2
-    B3 --> A3
+```rust
+let all_stations: FastTable = (0..num_chunks)
+    .into_par_iter()
+    .map(|i| {
+        let (start, end) = chunk_bounds(&mmap, num_chunks, i);
+        process_chunk(&mmap[start..end])
+    })
+    .reduce(FastTable::new, |mut acc, table| {
+        acc.merge(table);
+        acc
+    });
 ```
 
-## Dependencies
+Three choices keep the inner loop small.
 
-| Crate | Purpose |
-|-------|---------|
-| `memmap2` | Memory-mapped file I/O with advisory hints |
-| `rayon` | Data parallelism via work-stealing |
-| `xxhash-rust` | xxHash3 - fast non-cryptographic hashing |
-| `memchr` | SIMD-optimized byte search (NEON on ARM) |
+- **Borrow station names.** `memchr` finds the semicolon. The name stays
+  in the memory mapping, so each row needs no new string allocation.
+- **Store tenths as integers.** A reading of −3.4 becomes −34. Each entry
+  holds a minimum, maximum, sum and count. Only the final result needs
+  division and decimal formatting.
+- **Keep updates local.** Each chunk has 65,536 slots. XXH3 selects a
+  starting slot and linear probing handles different hashes that land
+  in the same slot.
 
-## Build & Run
+[Follow one row through the parser and table](docs/architecture.md)
 
-```bash
-# Build with native CPU optimizations
-RUSTFLAGS="-C target-cpu=native" cargo build --release
+## What has been verified?
 
-# Run (first run warms file cache)
-time ./target/release/onebrc > /dev/null
-time ./target/release/onebrc > /dev/null  # Use this timing
+[Verus](https://github.com/verus-lang/verus) checks the same integer and
+partitioning functions that the release binary calls. [P](https://github.com/p-org/P)
+explores a small model of worker schedules and merge orders.
+
+| Check | Local result |
+| --- | --- |
+| Verus · rounding, bounds, merge laws and chunk coverage | 21 verified |
+| P · normal execution and separate-chunk collisions | 1,100 schedules passed |
+| P · same-chunk collision | Counterexample reproduced |
+| Rust regression tests | 5 passed |
+
+```sh
+cargo test --locked
+# With Verus, P and the .NET 8 SDK installed
+./verification/check.sh
 ```
 
-## Input Format
+The final P case deliberately triggers an assertion. The script checks
+that the expected counterexample occurred. See the [verification guide](VERIFICATION.md)
+for tool versions, proof assumptions and the limits of the model.
 
-```
-StationName;Temperature
-London;15.2
-Paris;-3.4
-Tokyo;22.1
-...
-```
+## Input and correctness limits
 
-## Output Format
+- Use trusted, complete UTF-8 records of the form `London;-3.4` with LF
+  line endings, no header and exactly one decimal place. Temperatures
+  range from −99.9 to 99.9. The arithmetic proofs assume at most one
+  billion readings. The table targets at most 10,000 distinct stations.
+- Keep the mapped file unchanged. The parser reads digits through raw
+  pointers. A malformed or truncated value can cause an out-of-bounds
+  read. The proofs do not cover those reads.
+- Local updates compare full 64-bit hashes without checking name bytes.
+  Two different names with the same full hash in one chunk will be
+  combined. The merge step cannot undo that mistake.
 
-```
-{Aadorf=-99.9/0.3/99.9, Aalen=-99.9/-0.4/99.9, ...}
-```
+## Experiments and next steps
 
-Format: `StationName=min/avg/max` sorted alphabetically.
+A [fused delimiter scanner and hash](docs/experiments/fused-scanning.md)
+took 0.990 s against 0.986 s for the library calls in an earlier test.
+The extra code bought no clear speedup, so the library calls stayed.
 
-## Optimization Techniques Used
-
-1. **Memory Mapping** - Zero-copy file access via `mmap`
-2. **Sequential Advice** - Kernel read-ahead optimization
-3. **Parallel Processing** - Work-stealing via Rayon (14 threads on M4 Max)
-4. **Custom Hash Table** - 65K slots, hash-only comparison
-5. **Zero-Copy Strings** - Station names reference mmap directly
-6. **SIMD Search** - `memchr` uses NEON for semicolon search
-7. **xxHash3** - Fast hashing optimized for short strings
-8. **Inline Unsafe Parsing** - Temperature parsed with raw pointer arithmetic
-9. **Integer Arithmetic** - Temperatures scaled by 10 to avoid floats
-10. **Minimal Branching** - Predictable branches in hot path
-
-## Performance Breakdown (from profiling)
-
-| Component | % Time | Notes |
-|-----------|--------|-------|
-| xxHash3 hashing | ~57% | Station name hashing |
-| memchr search | ~22% | Finding semicolons |
-| FastTable update | ~18% | Hash table operations |
-| Other | ~3% | Merge, sort, output |
-
-## Hasher Comparison
-
-During development, multiple hash functions were tested:
-
-| Hasher | Time | Notes |
-|--------|------|-------|
-| **xxHash3** | ~1.5s | Winner - optimized for short strings |
-| ahash | ~1.5s | Similar performance, more complex API |
-| Highway | ~3.3s | Too much setup overhead for short strings |
-| FxHash | ~3.7s | Poor distribution caused collisions |
-
-## Code Structure
-
-```
-src/main.rs
-├── StationStats      - Per-station aggregated data
-├── FastTable         - Open-addressed hash table
-│   ├── new()         - Initialize with 65K slots
-│   ├── update()      - Insert/update station (hash-only lookup)
-│   ├── merge()       - Combine tables from parallel workers
-│   └── merge_entry() - Merge single entry
-├── main()            - Entry point, orchestrates parallel processing
-└── process_chunk()   - Core parsing loop (memchr + xxHash3 + parse)
-```
-
-## Verification
-
-Run `./verification/check.sh` for the Verus proofs, Rust regression tests
-and P model checks. See [VERIFICATION.md](VERIFICATION.md) for tool versions,
-the expected hash collision counterexample and the limits of the proofs.
-
-## Future Optimizations
-
-- [x] Evaluate fused SWAR semicolon search and hashing (results below)
-- [ ] Prefetching hints for hash table access
-- [ ] Custom allocator for hash table entries
-
-### Fused station scanning and hashing proposal
-
-**Recommendation:** Keep `memchr` and xxHash3. In a temporary prototype,
-the fused scanner showed no clear speedup with hash-only lookups and was
-about 9% slower with station-name checks.
-
-| Lookup policy | memchr + xxHash3 | Fused SWAR + rolling hash |
-| --- | ---: | ---: |
-| Hash only | 0.986 s | 0.990 s |
-| Hash and station name | 1.360 s | 1.489 s |
-
-Each row compares variants in the same benchmark session on an Apple M5 Pro
-with Rust 1.97.1 and `-C target-cpu=native` in release mode. Times are median
-wall times over five runs after one warm-up, rotating execution order.
-The Python generator produced 1,000,000,000 rows (15,882,441,604 bytes,
-8,873 distinct names). All variants matched an independent implementation
-using a standard HashMap keyed by station name. Hash-only lookup can still
-merge distinct names on other inputs if their full 64-bit hashes match.
-
-Test a helper `scan_station(data: &[u8]) -> Option<(usize, u64)>` in
-`process_chunk`. Return the semicolon offset and a station hash together.
-The current `memchr` and xxHash3 calls account for about 79% of the
-profile above. A single pass could save work, but the extra arithmetic
-may cost more than rereading a short name already in cache.
-
-1. Read complete 8-byte words with `chunks_exact(8)` and `u64::from_le_bytes`.
-   XOR each word with `0x3b3b3b3b3b3b3b3b` to turn semicolons into zero bytes.
-   For the resulting word `x`, compute
-   `x.wrapping_sub(0x0101010101010101) & !x & 0x8080808080808080`.
-2. If the mask is zero, mix the whole word into a running hash. Start
-   with seed `0x9e3779b97f4a7c15` and use `(h ^ word).rotate_left(5).wrapping_mul(0x517cc1b727220a95)`.
-   This changes the hash function. Keep xxHash3 as the benchmark baseline.
-3. Otherwise, `mask.trailing_zeros() / 8` gives the first delimiter's byte
-   index within the word. Mix only the preceding bytes, zero-padded,
-   then mix the total name length. Scan the final short slice byte by byte
-   using the same padding rule. Return `None` if no delimiter exists.
-4. Compare station bytes on matching hashes in both benchmark variants.
-   Probe onward for unequal names. A full hash collision must never combine
-   two stations. Also time the unchanged binary to measure the net effect.
-
-Check offsets against `memchr` and results against a name-keyed reference.
-Cover UTF-8, lengths 1 through 100 bytes, every delimiter alignment, short
-tails, and the same name followed by different temperatures. Force a hash
-collision in a table test. Compare median wall time over at least five
-warm runs per variant with identical data, build flags, and thread count.
-Record probe counts separately to spot clustering in the low 16 hash bits.
+The next experiments are to benchmark a bounds-checked parser, reduce
+the cost of checking names on hash matches, and prove that table probing
+terminates under the station limit.
